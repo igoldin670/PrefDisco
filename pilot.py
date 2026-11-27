@@ -1,0 +1,237 @@
+"""Run the three PrefDisco conditions on one released MATH example."""
+
+import argparse
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+
+DATASET_REVISION = "38831e0a96334362c3d0c5052c49eae257c363e6"
+DATASET_URL = (
+    "https://huggingface.co/datasets/stellalisy/prefq-bench/resolve/"
+    f"{DATASET_REVISION}/benchmark_1k/math/train.jsonl"
+)
+EXAMPLE_ID = "problem_0_sharma_b0aabc31"
+PERSONA_FIELDS = (
+    "name", "minimal_necessary_description", "demographics", "educational_profile",
+    "personality_big5", "backstory", "domain_expertise",
+)
+GRADING_PREFERENCES = ("Explanation Depth", "Preferred Format", "Language Simplicity")
+FINAL_SETTINGS = {
+    "temperature": 0,
+    "stream": False,
+    "max_tokens": 1024,
+    "chat_template_kwargs": {"enable_thinking": False},
+}
+SMOKE_PROMPT = "Reply with exactly OK."
+CLARIFICATION_PROMPT = (
+    "Ask one short, single-part question about how the user wants the math explanation. "
+    "Reply with just that question, without solving the problem or asking for math facts."
+)
+PROFILE_PROMPT = "Tailor the math explanation to this benchmark persona and their preferences.\n\n"
+ANSWER_NOW = "\n\nPlease answer my original math question now."
+
+
+def load_example(path):
+    source = path.open(encoding="utf-8") if path else urlopen(DATASET_URL, timeout=30)
+    with source:
+        # The pinned row is first in the release. Reading by line avoids a full download.
+        for line_number, line in enumerate(source, start=1):
+            if line.strip():
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError(f"Expected a JSON object at benchmark line {line_number}")
+                if row.get("type") == "personalized_problem" and row.get("problem_id") == EXAMPLE_ID:
+                    return row
+    raise ValueError(f"Released example {EXAMPLE_ID} is missing")
+
+
+def persona_context(example):
+    # Include the scales so a value such as 4 has a meaning. Keep rubric and rationales local.
+    persona = {field: example["persona"][field] for field in PERSONA_FIELDS}
+    preferences = {
+        name: {field: preference[field] for field in ("description", "value", "value_range")}
+        for name, preference in example["persona_preferences"].items()
+    }
+    return json.dumps({"persona": persona, "preferences": preferences}, ensure_ascii=False, indent=2)
+
+
+def http_client(base_url):
+    url = urlsplit(base_url)
+    if (
+        url.scheme not in ("http", "https") or not url.hostname
+        or url.username or url.password or url.query or url.fragment
+    ):
+        raise ValueError("Use an HTTP(S) base URL such as http://127.0.0.1:9931/v1")
+    endpoint = base_url.rstrip("/") + "/chat/completions"
+    # Talk directly to the configured server, even when the shell uses a web proxy.
+    opener = build_opener(ProxyHandler({}))
+    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get("PREFDISCO_API_KEY")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    def post(payload):
+        request = Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers)
+        try:
+            with opener.open(request, timeout=300) as response:
+                return json.load(response)
+        except HTTPError as error:
+            raise ValueError(f"Local chat request returned HTTP {error.code}") from error
+
+    return post
+
+
+def mock_client(payload):
+    messages = payload["messages"]
+    if messages[0]["content"] == CLARIFICATION_PROMPT:
+        content = "How much detail would you like in the explanation?"
+    else:
+        content = "Mock final answer. This is a request-routing check."
+    return {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+
+
+def message(role, content):
+    return {"role": role, "content": content}
+
+
+def run_pilot(example, post, model, quantization, mock):
+    question = example["original_problem"]["problem"]
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("The example is missing its math question")
+    math_question = message("user", question)
+    context = persona_context(example)
+
+    def generate(messages, max_tokens=FINAL_SETTINGS["max_tokens"]):
+        payload = {**FINAL_SETTINGS, "model": model, "messages": messages, "max_tokens": max_tokens}
+        started = time.perf_counter()
+        response = post(payload)
+        elapsed = time.perf_counter() - started
+        try:
+            choice = response["choices"][0]
+            content = choice["message"]["content"]
+        except (IndexError, KeyError, TypeError) as error:
+            raise ValueError("Expected an OpenAI-compatible chat completion") from error
+        if choice.get("finish_reason") == "length":
+            raise ValueError(f"The model reached the {max_tokens}-token limit")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("The model returned an empty message")
+        return content.strip(), elapsed
+
+    def record(condition, final, clarification=None, reply=None, clarification_latency=None):
+        final_answer, final_latency = final
+        return {
+            "example_id": example["problem_id"],
+            "dataset_revision": DATASET_REVISION,
+            "condition": condition,
+            "model": model,
+            "quantization": quantization,
+            "mode": "mock" if mock else "local",
+            "clarification": clarification,
+            "reply": reply,
+            "final_answer": final_answer,
+            "clarification_latency_s": clarification_latency,
+            "final_latency_s": final_latency,
+            "final_settings": FINAL_SETTINGS,
+            "pilot": {
+                "clarification_budget": 1,
+                "respondent": "scripted" if mock else "human_role_play",
+                "grading": "manual",
+            },
+        }
+
+    if not mock:
+        print("Checking the local endpoint with one short request...", flush=True)
+        smoke, _ = generate([message("user", SMOKE_PROMPT)], max_tokens=16)
+        if smoke.upper().rstrip(".") != "OK":
+            raise ValueError("The endpoint preflight expected a short OK response")
+        print("Generating the question-only answer and one clarification...", flush=True)
+
+    # Each condition starts a fresh request. Only the inference condition carries a dialogue.
+    rows = [record("no_prompt", generate([math_question]))]
+    clarification, clarification_latency = generate(
+        [message("system", CLARIFICATION_PROMPT), math_question], max_tokens=96
+    )
+    if clarification.count("?") != 1 or not clarification.endswith("?") or "\n" in clarification:
+        raise ValueError("Expected one short clarification ending with a question mark")
+
+    if mock:
+        depth = example["persona_preferences"]["Explanation Depth"]
+        reply = f"I prefer level {depth['value']} for explanation depth ({depth['value_range']})."
+    else:
+        print(f"\nBenchmark persona for your reply\n{context}")
+        print(f"\nModel clarification\n{clarification}")
+        reply = input("Reply in character with only the requested preference: ").strip()
+        if not reply:
+            raise ValueError("A persona reply is required. Use 'I have no preference' if applicable")
+        print("Generating the two remaining answers...", flush=True)
+
+    infer_final = generate([
+        math_question, message("assistant", clarification), message("user", reply + ANSWER_NOW),
+    ])
+    rows.append(record("infer_persona", infer_final, clarification, reply, clarification_latency))
+    known_final = generate([message("system", PROFILE_PROMPT + context), math_question])
+    rows.append(record("persona_known", known_final))
+    return rows
+
+
+def grading_key(example):
+    problem = example["original_problem"]
+    preferences = example["persona_preferences"]
+    lines = [f"Reference answer\n{problem['answer']}", f"Reference solution\n{problem['solution']}"]
+    lines.append("Preference targets")
+    for name in GRADING_PREFERENCES:
+        preference = preferences[name]
+        lines.append(f"- {name} = {preference['value']} ({preference['value_range']})")
+    return "\n\n".join(lines)
+
+
+def write_run(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent) as temporary:
+        for row in rows:
+            temporary.write(json.dumps(row, ensure_ascii=False) + "\n")
+        temporary.flush()
+        # Publish the completed file in one step. A hard link fails if the output already exists.
+        os.link(temporary.name, path)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mock", action="store_true", help="use scripted model and persona replies")
+    parser.add_argument("--data", type=Path, help="local JSONL with the pinned MATH example")
+    parser.add_argument("--base-url", default="http://127.0.0.1:9931/v1", help="local chat API base URL")
+    parser.add_argument("--model", help="model ID advertised by the server")
+    parser.add_argument("--quantization", help="quantization of the model actually loaded")
+    parser.add_argument("--output", type=Path, required=True, help="new JSONL file for this run")
+    args = parser.parse_args(argv)
+    if not args.mock and (not args.model or not args.quantization):
+        parser.error("a live run requires --model and --quantization")
+    if args.output.exists():
+        parser.error(f"{args.output} already exists. Choose a new --output path.")
+
+    try:
+        post = mock_client if args.mock else http_client(args.base_url)
+        example = load_example(args.data)
+        key = "" if args.mock else grading_key(example)
+        model = "mock" if args.mock else args.model
+        quantization = "mock" if args.mock else args.quantization
+        rows = run_pilot(example, post, model, quantization, args.mock)
+        write_run(args.output, rows)
+    except (EOFError, KeyError, OSError, TypeError, ValueError) as error:
+        parser.exit(1, f"Pilot failed: {error or type(error).__name__}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "\nPilot canceled.\n")
+
+    print(f"Wrote {len(rows)} {'mock' if args.mock else 'live'} rows to {args.output}")
+    if key:
+        print(f"\n{key}")
+
+
+if __name__ == "__main__":
+    main()

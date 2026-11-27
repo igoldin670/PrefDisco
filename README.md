@@ -1,0 +1,103 @@
+# PrefDisco · The one-question pilot
+
+> Does one clarifying question help the same Qwen3.8 model explain math the way a user prefers while keeping its answer correct?
+
+One released MATH item, three conditions, and a local inference endpoint. Based on [PrefDisco at ICLR 2026](https://openreview.net/pdf/7d0dcdc2c11cc79f3c930205861514f966153149.pdf).
+
+[Quickstart](#quickstart) &nbsp;·&nbsp; [Run on Linux](#run-on-linux) &nbsp;·&nbsp; [Grade the answers](#grade-the-answers)
+
+```mermaid
+flowchart LR
+    item["One released<br/>MATH item"]
+    direct["no_prompt<br/>Question only"]
+    infer["infer_persona<br/>Qwen asks once"]
+    known["persona_known<br/>Full profile and preferences"]
+    reply["One focused<br/>human reply"]
+    answer["Same Qwen3.8<br/>Final answer in each condition"]
+    math["Math correctness"]
+    preference["Preference match"]
+
+    item --> direct --> answer
+    item --> infer --> reply --> answer
+    item --> known --> answer
+    answer --> math
+    answer --> preference
+
+    classDef source fill:#134e4a,stroke:#14b8a6,color:#fff
+    classDef exchange fill:#312e81,stroke:#818cf8,color:#fff
+    classDef scoring fill:#713f12,stroke:#f59e0b,color:#fff
+    class item,answer source
+    class infer,reply exchange
+    class math,preference scoring
+```
+
+## Quickstart
+
+From the checkout, run the tests and then the mock pilot with Python 3.9 or newer.
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 pilot.py --mock --output runs/mock.jsonl
+```
+
+The mock uses scripted responses and reads the first personalized record (`problem_0_sharma_b0aabc31`) from the [pinned MATH release](https://huggingface.co/datasets/stellalisy/prefq-bench/blob/38831e0a96334362c3d0c5052c49eae257c363e6/benchmark_1k/math/train.jsonl). Supply `--data path/to/train.jsonl` to use a local copy. The tests capture all five HTTP requests of a live-shaped run, including the endpoint check. They verify the context each condition receives and keep the worked solution, reference answer, and evaluation rubric out of the request bodies.
+
+## Run on Linux
+
+Use a ready Qwen3.8 endpoint if available. For a 6 GiB RTX 3060, the fallback is a single **7.63 GB Qwen3.8-27B UD-IQ2_XS GGUF** with partial GPU offload. At 30 GPU layers, budget roughly **5–6 GiB available system RAM** and **4–5 GiB free VRAM** for weights and runtime buffers. Check with `free -h` and `nvidia-smi`. Start with at least 6 GiB available RAM and 5 GiB free VRAM, and confirm the fit in the server’s load log. The mock check ran with about 4.7 GiB RAM available. [GGUF file](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/main/Qwen3.8-27B-UD-IQ2_XS.gguf) · [llama.cpp CUDA release](https://github.com/ggml-org/llama.cpp/releases/tag/b12756)
+
+With CUDA-enabled `llama-server` on your PATH, set the model directory to a location on your model drive. The download command is only needed to obtain the GGUF.
+
+```bash
+export PREFDISCO_MODEL_DIR='/path/to/model-drive/prefdisco-models'
+mkdir -p "$PREFDISCO_MODEL_DIR"
+MODEL_FILE="$PREFDISCO_MODEL_DIR/Qwen3.8-27B-UD-IQ2_XS.gguf"
+MODEL_REPO='https://huggingface.co/unsloth/Qwen3.8-27B-GGUF'
+MODEL_REV='4af51b3542f775b0a8e4b310bfb3f17e01c306c9'
+curl --fail --location --continue-at - --output "$MODEL_FILE" \
+  "$MODEL_REPO/resolve/$MODEL_REV/Qwen3.8-27B-UD-IQ2_XS.gguf"
+printf '%s  %s\n' 'be3842ebaaaf8412e434ce856cb05abb0ae9033494c61bff09b289a90d7f7f8e' \
+  "$MODEL_FILE" | sha256sum --check
+```
+
+```bash
+llama-server --model "$MODEL_FILE" --alias Qwen3.8-27B --host 127.0.0.1 \
+  --port 9931 --ctx-size 4096 --parallel 1 --gpu-layers 30 \
+  --batch-size 128 --ubatch-size 128 --no-mmproj --reasoning off
+```
+
+In another terminal, from the checkout, run the pilot. For another local server, set `--base-url` to its OpenAI-compatible API base and pass the model ID and quantization it actually serves. Set `PREFDISCO_API_KEY` if that server requires a token.
+
+```bash
+python3 pilot.py --base-url http://127.0.0.1:9931/v1 --model Qwen3.8-27B \
+  --quantization UD-IQ2_XS --output runs/pilot.jsonl
+```
+
+The runner sends one short chat request to check the endpoint before the pilot. When asked, read the benchmark persona printed in the terminal and answer the clarification in character, revealing only the requested preference. The same final-answer settings apply to all three conditions.
+
+<details>
+<summary>Strata and Qwen3.8-Flash-Next</summary>
+
+If Strata is installed, inspect this compatibility plan before any model download.
+
+```bash
+strata launch --plan --family qwen --model q2_0 --context 4096 \
+  --parallel 1 --vision off --drafting off
+```
+
+This pack is **66.4 GB** on disk and needs about **37.6 GB** of resident weights across CPU and GPU before runtime overhead. Strata was unavailable during the laptop check. The pack exceeds the laptop’s memory budget for RAM offload. [Strata model guide](https://github.com/Niko1221/Strata/blob/main/docs/MODELS.md#qwen38-flash-next)
+
+</details>
+
+## Grade the answers
+
+The pilot uses one clarification, a human playing the released persona, and manual grades. The terminal prints the reference and preference targets after a live run. Open `runs/pilot.jsonl` to compare the three final answers. Each row records its condition and model, the clarification and reply if present, and request times in seconds. The reply time and endpoint check are excluded from those times.
+
+| Score | Rule |
+| --- | --- |
+| **Math correctness · 0–1** | Give 1 for a result equivalent to the reference with sound reasoning. Give 0 otherwise. |
+| **Preference match · 0–2** | Grade explanation depth, presentation format, and language simplicity against the same released targets in each condition. Give 0 for none met, 1 for one or two, and 2 for all three. |
+
+Compare `infer_persona` with `no_prompt` first. Look for an explanation that uses the preference revealed in the reply and earns a higher match grade with correctness intact. Compare it with `persona_known` to see what a single exchange captured from the full profile. Use real model outputs to grade the research question.
+
+Released data and the original evaluation are from [the upstream PrefDisco project](https://github.com/stellalisy/PrefDisco).
