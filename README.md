@@ -44,7 +44,7 @@ The mock uses scripted responses and reads the first personalized record (`probl
 
 ## Run on Linux
 
-Use a ready Qwen3.8 endpoint if available. For a 6 GiB RTX 3060, the fallback is a single **7.63 GB Qwen3.8-27B UD-IQ2_XS GGUF** with partial GPU offload. At 30 GPU layers, budget roughly **5–6 GiB available system RAM** and **4–5 GiB free VRAM** for weights and runtime buffers. Check with `free -h` and `nvidia-smi`. Start with at least 6 GiB available RAM and 5 GiB free VRAM, and confirm the fit in the server’s load log. The mock check ran with about 4.7 GiB RAM available. [GGUF file](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/main/Qwen3.8-27B-UD-IQ2_XS.gguf) · [llama.cpp CUDA release](https://github.com/ggml-org/llama.cpp/releases/tag/b12756)
+Use a ready Qwen3.8 endpoint if available. For a 6 GiB RTX 3060, the fallback is a single **7.63 GB Qwen3.8-27B UD-IQ2_XS GGUF** with partial GPU offload. At 30 GPU layers, budget roughly **5 to 6 GiB available system RAM** and **4 to 5 GiB free VRAM** for weights and runtime buffers. Check with `free -h` and `nvidia-smi`. Start with at least 6 GiB available RAM and 5 GiB free VRAM, and confirm the fit in the server’s load log. The mock check ran with about 4.7 GiB RAM available. [GGUF file](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/main/Qwen3.8-27B-UD-IQ2_XS.gguf) · [llama.cpp CUDA release](https://github.com/ggml-org/llama.cpp/releases/tag/b12756)
 
 With CUDA-enabled `llama-server` on your PATH, set the model directory to a location on your model drive. The download command is only needed to obtain the GGUF.
 
@@ -95,8 +95,8 @@ The pilot uses one clarification, a human playing the released persona, and manu
 
 | Score | Rule |
 | --- | --- |
-| **Math correctness · 0–1** | Give 1 for a result equivalent to the reference with sound reasoning. Give 0 otherwise. |
-| **Preference match · 0–2** | Grade explanation depth, presentation format, and language simplicity against the same released targets in each condition. Give 0 for none met, 1 for one or two, and 2 for all three. |
+| **Math correctness · 0 or 1** | Give 1 for a result equivalent to the reference with sound reasoning. Give 0 otherwise. |
+| **Preference match · 0 to 2** | Grade explanation depth, presentation format, and language simplicity against the same released targets in each condition. Give 0 for none met, 1 for one or two, and 2 for all three. |
 
 Compare `infer_persona` with `no_prompt` first. Look for an explanation that uses the preference revealed in the reply and earns a higher match grade with correctness intact. Compare it with `persona_known` to see what a single exchange captured from the full profile. Use real model outputs to grade the research question.
 
