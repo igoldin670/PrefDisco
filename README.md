@@ -75,6 +75,35 @@ python3 pilot.py --base-url http://127.0.0.1:9931/v1 --model Qwen3.8-27B \
 
 The runner sends one short chat request to check the endpoint before the pilot. When asked, read the benchmark persona printed in the terminal and answer the clarification in character, revealing only the requested preference. The same final-answer settings apply to all three conditions.
 
+### Five-problem run
+
+Start the same server with `--ctx-size 5120` to fit the full profiles and a 2,048-token answer budget. Use one server slot and save a local copy of the pinned MATH release as `runs/math.jsonl`. The selected rows are the first eligible ones in release order for five distinct source problems. Each has a reference answer and the three pilot preference targets.
+
+```bash
+mkdir -p runs/expanded-2048
+for id in problem_0_sharma_b0aabc31 problem_1_herrera_94410906 \
+  problem_2_al-mansouri_3dc16120 problem_3_adebayo_25c11cd9 \
+  problem_4_al-rashid_e1b7ce72; do
+  output="runs/expanded-2048/$id.jsonl"
+  if [ -e "$output" ]; then
+    continue
+  fi
+  printf 'Running %s\n' "$id"
+  python3 -u pilot.py --data runs/math.jsonl --example-id "$id" \
+    --base-url http://127.0.0.1:9931/v1 --model Qwen3.8-27B \
+    --quantization UD-IQ2_XS --max-tokens 2048 --respondent local \
+    --output "$output" >>"runs/expanded-2048/$id.log" 2>&1
+  result=$?
+  if [ "$result" -eq 130 ]; then
+    break
+  elif [ "$result" -ne 0 ]; then
+    printf 'Failed %s. See its log.\n' "$id" >&2
+  fi
+done
+```
+
+With `--respondent local`, a separate request to the same local model plays the persona so the batch can run unattended. The solver gets only the simulator's reply in `infer_persona`. Review each reply for relevance before comparing scores. `--respondent human` remains the default.
+
 <details>
 <summary>Strata and Qwen3.8-Flash-Next</summary>
 
@@ -91,11 +120,11 @@ This pack is **66.4 GB** on disk and needs about **37.6 GB** of resident weights
 
 ## Grade the answers
 
-The pilot uses one clarification, a human playing the released persona, and manual grades. The terminal prints the reference and preference targets after a live run. Open `runs/pilot.jsonl` to compare the three final answers. Each row records its condition and model, the clarification and reply if present, and request times in seconds. The reply time and endpoint check are excluded from those times.
+The pilot uses one clarification and manual grades. The runner prints the reference and preference targets after a live run. The JSONL records the three answers, who played the persona, the clarification and reply, and request times in seconds. The reply time and endpoint check are excluded from those times.
 
-If a final answer reaches the shared 1,024-token cap, the runner saves the text generated so far and records `length` as its `final_finish_reason`. Check whether the visible answer and reasoning are complete before scoring.
+If a final answer reaches the shared token cap, the runner saves the text generated so far and records `length` as its `final_finish_reason`. Check whether the visible answer and reasoning are complete before scoring.
 
-Each local request has a ten-minute socket timeout to allow for CPU offload. If the run stops after finishing some conditions, the runner saves those rows in a separate `pilot.partial-*.jsonl` file.
+Each local request has a ten-minute socket timeout at the default budget and a twenty-minute timeout above 1,024 tokens. If a problem stops after finishing some conditions, the runner saves those rows in a separate partial JSONL file.
 
 | Score | Rule |
 | --- | --- |

@@ -35,21 +35,25 @@ CLARIFICATION_PROMPT = (
     "Reply with just that question, without solving the problem or asking for math facts."
 )
 PROFILE_PROMPT = "Tailor the math explanation to this benchmark persona and their preferences.\n\n"
+SIMULATOR_PROMPT = (
+    "Role-play the benchmark learner. Reply to the clarification in one short sentence "
+    "in the first person. State only the requested explanation preference. "
+    "Do not solve the math problem or disclose unrelated profile details.\n\n"
+)
 ANSWER_NOW = "\n\nPlease answer my original math question now."
 
 
-def load_example(path):
+def load_example(path, example_id=EXAMPLE_ID):
     source = path.open(encoding="utf-8") if path else urlopen(DATASET_URL, timeout=30)
     with source:
-        # The pinned row is first in the release. Reading by line avoids a full download.
         for line_number, line in enumerate(source, start=1):
             if line.strip():
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError(f"Expected a JSON object at benchmark line {line_number}")
-                if row.get("type") == "personalized_problem" and row.get("problem_id") == EXAMPLE_ID:
+                if row.get("type") == "personalized_problem" and row.get("problem_id") == example_id:
                     return row
-    raise ValueError(f"Released example {EXAMPLE_ID} is missing")
+    raise ValueError(f"Released example {example_id} is missing")
 
 
 def persona_context(example):
@@ -62,7 +66,7 @@ def persona_context(example):
     return json.dumps({"persona": persona, "preferences": preferences}, ensure_ascii=False, indent=2)
 
 
-def http_client(base_url):
+def http_client(base_url, timeout=600):
     url = urlsplit(base_url)
     if (
         url.scheme not in ("http", "https") or not url.hostname
@@ -81,7 +85,7 @@ def http_client(base_url):
         request = Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers)
         try:
             # A long reply with CPU offload can take several minutes to arrive.
-            with opener.open(request, timeout=600) as response:
+            with opener.open(request, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as error:
             raise ValueError(f"Local chat request returned HTTP {error.code}") from error
@@ -102,15 +106,20 @@ def message(role, content):
     return {"role": role, "content": content}
 
 
-def run_pilot(example, post, model, quantization, mock):
+def run_pilot(example, post, model, quantization, mock, *, max_tokens, respondent):
     question = example["original_problem"]["problem"]
     if not isinstance(question, str) or not question.strip():
         raise ValueError("The example is missing its math question")
     math_question = message("user", question)
     context = persona_context(example)
+    final_settings = {**FINAL_SETTINGS, "max_tokens": max_tokens}
+    respondent_type = "scripted" if mock else {
+        "human": "human_role_play",
+        "local": "local_model_role_play",
+    }[respondent]
 
-    def generate(messages, max_tokens=FINAL_SETTINGS["max_tokens"], *, keep_partial=False):
-        payload = {**FINAL_SETTINGS, "model": model, "messages": messages, "max_tokens": max_tokens}
+    def generate(messages, token_limit=max_tokens, *, keep_partial=False):
+        payload = {**final_settings, "model": model, "messages": messages, "max_tokens": token_limit}
         started = time.perf_counter()
         response = post(payload)
         elapsed = time.perf_counter() - started
@@ -122,7 +131,7 @@ def run_pilot(example, post, model, quantization, mock):
         finish_reason = choice.get("finish_reason")
         if finish_reason == "length":
             if not keep_partial:
-                raise ValueError(f"The model reached the {max_tokens}-token limit")
+                raise ValueError(f"The model reached the {token_limit}-token limit")
             # A capped final answer is still an outcome to grade.
             if content is None:
                 content = ""
@@ -131,6 +140,8 @@ def run_pilot(example, post, model, quantization, mock):
         return content.strip(), elapsed, finish_reason
 
     def answer_condition(condition, messages, clarification=None, reply=None, clarification_latency=None):
+        if not mock:
+            print(f"Generating {condition} for {example['problem_id']}...", flush=True)
         final_answer, final_latency, finish_reason = generate(messages, keep_partial=True)
         return {
             "example_id": example["problem_id"],
@@ -145,25 +156,24 @@ def run_pilot(example, post, model, quantization, mock):
             "final_finish_reason": finish_reason,
             "clarification_latency_s": clarification_latency,
             "final_latency_s": final_latency,
-            "final_settings": FINAL_SETTINGS,
+            "final_settings": final_settings,
             "pilot": {
                 "clarification_budget": 1,
-                "respondent": "scripted" if mock else "human_role_play",
+                "respondent": respondent_type,
                 "grading": "manual",
             },
         }
 
     if not mock:
         print("Checking the local endpoint with one short request...", flush=True)
-        smoke, _, _ = generate([message("user", SMOKE_PROMPT)], max_tokens=16)
+        smoke, _, _ = generate([message("user", SMOKE_PROMPT)], token_limit=16)
         if smoke.upper().rstrip(".") != "OK":
             raise ValueError("The endpoint preflight expected a short OK response")
-        print("Generating the question-only answer and one clarification...", flush=True)
 
     # Each condition starts a fresh request. Only the inference condition carries a dialogue.
     yield answer_condition("no_prompt", [math_question])
     clarification, clarification_latency, _ = generate(
-        [message("system", CLARIFICATION_PROMPT), math_question], max_tokens=96
+        [message("system", CLARIFICATION_PROMPT), math_question], token_limit=96
     )
     if clarification.count("?") != 1 or not clarification.endswith("?") or "\n" in clarification:
         raise ValueError("Expected one short clarification ending with a question mark")
@@ -171,13 +181,22 @@ def run_pilot(example, post, model, quantization, mock):
     if mock:
         depth = example["persona_preferences"]["Explanation Depth"]
         reply = f"I prefer level {depth['value']} for explanation depth ({depth['value_range']})."
+    elif respondent == "local":
+        print(f"Simulating the persona reply for {example['problem_id']}...", flush=True)
+        # Only the generated reply is forwarded to the solver's conversation.
+        simulator_messages = [
+            message("system", SIMULATOR_PROMPT + context),
+            message("user", f"Math problem\n{question}\n\nClarification\n{clarification}"),
+        ]
+        reply, _, _ = generate(simulator_messages, token_limit=96)
+        if len(reply.splitlines()) != 1:
+            raise ValueError("Expected a one-line simulated persona reply")
     else:
         print(f"\nBenchmark persona for your reply\n{context}")
         print(f"\nModel clarification\n{clarification}")
         reply = input("Reply in character with only the requested preference: ").strip()
         if not reply:
             raise ValueError("A persona reply is required. Use 'I have no preference' if applicable")
-        print("Generating the two remaining answers...", flush=True)
 
     infer_messages = [
         math_question, message("assistant", clarification), message("user", reply + ANSWER_NOW),
@@ -222,12 +241,17 @@ def save_partial_run(path, rows):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mock", action="store_true", help="use scripted model and persona replies")
-    parser.add_argument("--data", type=Path, help="local JSONL with the pinned MATH example")
+    parser.add_argument("--data", type=Path, help="local JSONL from the pinned MATH release")
+    parser.add_argument("--example-id", default=EXAMPLE_ID, help="problem_id of the released row")
+    parser.add_argument("--max-tokens", type=int, default=FINAL_SETTINGS["max_tokens"], help="budget for each final answer")
+    parser.add_argument("--respondent", choices=("human", "local"), default="human", help="who plays the benchmark learner")
     parser.add_argument("--base-url", default="http://127.0.0.1:9931/v1", help="local chat API base URL")
     parser.add_argument("--model", help="model ID advertised by the server")
     parser.add_argument("--quantization", help="quantization of the model actually loaded")
     parser.add_argument("--output", type=Path, required=True, help="new JSONL file for this run")
     args = parser.parse_args(argv)
+    if args.max_tokens <= 0:
+        parser.error("--max-tokens must be positive")
     if not args.mock and (not args.model or not args.quantization):
         parser.error("a live run requires --model and --quantization")
     if args.output.exists():
@@ -235,12 +259,16 @@ def main(argv=None):
 
     rows = []
     try:
-        post = mock_client if args.mock else http_client(args.base_url)
-        example = load_example(args.data)
+        timeout = 1200 if args.max_tokens > FINAL_SETTINGS["max_tokens"] else 600
+        post = mock_client if args.mock else http_client(args.base_url, timeout=timeout)
+        example = load_example(args.data, args.example_id)
         key = "" if args.mock else grading_key(example)
         model = "mock" if args.mock else args.model
         quantization = "mock" if args.mock else args.quantization
-        for row in run_pilot(example, post, model, quantization, args.mock):
+        for row in run_pilot(
+            example, post, model, quantization, args.mock,
+            max_tokens=args.max_tokens, respondent=args.respondent,
+        ):
             rows.append(row)
         write_run(args.output, rows)
     except (EOFError, KeyError, OSError, TypeError, ValueError) as error:

@@ -146,6 +146,53 @@ class PilotTests(unittest.TestCase):
         for row in (rows[0], rows[2]):
             self.assertEqual((row["clarification"], row["reply"], row["clarification_latency_s"]), (None, None, None))
 
+    def test_selected_example_uses_the_local_simulator_and_shared_budget(self):
+        example_id = "problem_1_test"
+        problem_text = "Compute 3 + 3."
+        second = {
+            **EXAMPLE,
+            "problem_id": example_id,
+            "original_problem": {**EXAMPLE["original_problem"], "problem": problem_text},
+        }
+        with self.data.open("a", encoding="utf-8") as source:
+            source.write(json.dumps(second) + "\n")
+        responses = ["OK", "direct answer", CLARIFICATION, REPLY, "inferred answer", "known answer"]
+        with fake_endpoint(responses) as (url, requests):
+            with patch("builtins.input") as ask_human, redirect_stdout(io.StringIO()):
+                pilot.main(self.live_args(url) + [
+                    "--example-id", example_id, "--respondent", "local", "--max-tokens", "2048",
+                ])
+        ask_human.assert_not_called()
+
+        smoke, direct, ask, simulation, inferred, known = [payload for _, payload in requests]
+        question = {"role": "user", "content": problem_text}
+        self.assertEqual([smoke["max_tokens"], ask["max_tokens"], simulation["max_tokens"]], [16, 96, 96])
+        self.assertEqual(direct["messages"], [question])
+        self.assertEqual(ask["messages"][-1], question)
+        simulator_context = simulation["messages"][0]["content"].removeprefix(pilot.SIMULATOR_PROMPT)
+        self.assertEqual(json.loads(simulator_context), {"persona": PERSONA, "preferences": PREFERENCES})
+        self.assertEqual(simulation["messages"][1], {
+            "role": "user", "content": f"Math problem\n{problem_text}\n\nClarification\n{CLARIFICATION}",
+        })
+        self.assertEqual(inferred["messages"], [
+            question,
+            {"role": "assistant", "content": CLARIFICATION},
+            {"role": "user", "content": REPLY + pilot.ANSWER_NOW},
+        ])
+        self.assertEqual(known["messages"][-1], question)
+        expected_settings = {**pilot.FINAL_SETTINGS, "max_tokens": 2048}
+        for payload in (direct, inferred, known):
+            self.assertEqual(
+                {name: value for name, value in payload.items() if name not in ("messages", "model")},
+                expected_settings,
+            )
+        for private in ("REFERENCE_ANSWER", "WORKED_SOLUTION", "PRIVATE_RUBRIC", "PREFERENCE_RATIONALE"):
+            self.assertNotIn(private, json.dumps(requests))
+        for row in self.rows():
+            self.assertEqual(row["example_id"], example_id)
+            self.assertEqual(row["pilot"]["respondent"], "local_model_role_play")
+            self.assertEqual(row["final_settings"], expected_settings)
+
     def test_capped_final_answers_are_saved(self):
         partial = {"message": {"content": "Partial answer"}, "finish_reason": "length"}
         empty = {"message": {}, "finish_reason": "length"}
