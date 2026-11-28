@@ -2,9 +2,9 @@
 
 > Does one clarifying question help the same Qwen3.8 model explain math the way a user prefers while keeping its answer correct?
 
-One released MATH item, three conditions, and a local inference endpoint. Based on [PrefDisco at ICLR 2026](https://openreview.net/pdf/7d0dcdc2c11cc79f3c930205861514f966153149.pdf).
+One clarification per problem, three conditions, and a local inference endpoint. The one-problem pilot expands to five distinct released MATH problems. Based on [PrefDisco at ICLR 2026](https://openreview.net/pdf/7d0dcdc2c11cc79f3c930205861514f966153149.pdf).
 
-[Quickstart](#quickstart) &nbsp;·&nbsp; [Run on Linux](#run-on-linux) &nbsp;·&nbsp; [Grade the answers](#grade-the-answers)
+[Laptop results](#laptop-run-results) &nbsp;·&nbsp; [Quickstart](#quickstart) &nbsp;·&nbsp; [Run on Linux](#run-on-linux) &nbsp;·&nbsp; [Grade the answers](#grade-the-answers)
 
 ```mermaid
 flowchart LR
@@ -12,7 +12,7 @@ flowchart LR
     direct["no_prompt<br/>Question only"]
     infer["infer_persona<br/>Qwen asks once"]
     known["persona_known<br/>Full profile and preferences"]
-    reply["One focused<br/>human reply"]
+    reply["One focused<br/>persona reply"]
     answer["Same Qwen3.8<br/>Final answer in each condition"]
     math["Math correctness"]
     preference["Preference match"]
@@ -30,6 +30,22 @@ flowchart LR
     class infer,reply exchange
     class math,preference scoring
 ```
+
+## Laptop run results
+
+The laptop generated all **15 answers across five MATH problems**. Four problems met the focused-reply rule and enter the paired comparison below. A separate request to the same local model played the benchmark persona during this unattended batch. All conditions used Qwen3.8-27B `UD-IQ2_XS`, a 2,048-token final-answer cap, and temperature 0. Inference ran on a Linux laptop with an RTX 3060 Laptop GPU (6 GiB VRAM), 16 GB of system RAM, and 30 layers offloaded to the GPU through `llama.cpp`.
+
+| Measure across four paired problems | Question only | One clarification | Full persona |
+| --- | ---: | ---: | ---: |
+| Correct result and sound reasoning | **4/4** | 2/4 | 2/4 |
+| Correct final value | **4/4** | 3/4 | 3/4 |
+| Mean preference match (out of 2) | 1.00 | **1.25** | **1.25** |
+| Final answers that reached the token cap | 1/4 | 1/4 | 2/4 |
+| Median final request time | 4m 42s | 6m 43s | 9m 39s |
+
+On the bus-ridership problem, the clarification surfaced a preference for visuals and hands-on verification. Both personalized answers added a comparison table and a numerical check, kept the correct answer, and earned full preference credit. This one problem accounts for the entire increase in mean preference match. The same run also shows why the math grade checks the reasoning. One answer reached 284 and then incorrectly called it a perfect number. Another reached 16 for a complex-number modulus and gave a false rule about repeated multiplication.
+
+The fifth problem, about a greatest common divisor, was excluded from the paired scores because the simulated reply volunteered two preferences beyond the choice the model asked about. All three answers for that problem had correct math and earned 1 out of 2 for preference match. The paired results use one manual review of three preference dimensions. Final-request times exclude the clarification and reply, and the run resumed with the RAM prompt cache disabled after a timeout. Treat the figures as observations from this laptop pilot.
 
 ## Quickstart
 
