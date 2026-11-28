@@ -160,6 +160,25 @@ class PilotTests(unittest.TestCase):
         )
         self.assertIn("token limit in no_prompt, persona_known", console.getvalue())
 
+    def test_timeout_keeps_completed_conditions(self):
+        replies = [
+            {"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]}
+            for reply in ("OK", "direct answer", CLARIFICATION, "inferred answer")
+        ]
+        with patch("pilot.http_client") as client, patch("builtins.input", return_value=REPLY):
+            client.return_value.side_effect = [*replies, TimeoutError("timed out")]
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as console:
+                with self.assertRaises(SystemExit) as exit_result:
+                    pilot.main(self.live_args("http://127.0.0.1:9931/v1"))
+
+        self.assertEqual(exit_result.exception.code, 1)
+        self.assertFalse(self.output.exists())
+        partial, = self.output.parent.glob("run.partial-*.jsonl")
+        rows = [json.loads(line) for line in partial.read_text().splitlines()]
+        self.assertEqual([row["condition"] for row in rows], ["no_prompt", "infer_persona"])
+        self.assertEqual(rows[1]["reply"], REPLY)
+        self.assertIn("Pilot failed: timed out", console.getvalue())
+
     def test_wrong_smoke_response_stops_before_the_pilot(self):
         with fake_endpoint(["Wrong smoke response"]) as (url, requests):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error:

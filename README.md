@@ -95,6 +95,8 @@ The pilot uses one clarification, a human playing the released persona, and manu
 
 If a final answer reaches the shared 1,024-token cap, the runner saves the text generated so far and records `length` as its `final_finish_reason`. Check whether the visible answer and reasoning are complete before scoring.
 
+Each local request has a ten-minute socket timeout to allow for CPU offload. If the run stops after finishing some conditions, the runner saves those rows in a separate `pilot.partial-*.jsonl` file.
+
 | Score | Rule |
 | --- | --- |
 | **Math correctness · 0 or 1** | Give 1 for a result equivalent to the reference with sound reasoning. Give 0 otherwise. |

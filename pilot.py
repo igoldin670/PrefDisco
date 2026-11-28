@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -79,7 +80,8 @@ def http_client(base_url):
     def post(payload):
         request = Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers)
         try:
-            with opener.open(request, timeout=300) as response:
+            # A long reply with CPU offload can take several minutes to arrive.
+            with opener.open(request, timeout=600) as response:
                 return json.load(response)
         except HTTPError as error:
             raise ValueError(f"Local chat request returned HTTP {error.code}") from error
@@ -159,7 +161,7 @@ def run_pilot(example, post, model, quantization, mock):
         print("Generating the question-only answer and one clarification...", flush=True)
 
     # Each condition starts a fresh request. Only the inference condition carries a dialogue.
-    rows = [answer_condition("no_prompt", [math_question])]
+    yield answer_condition("no_prompt", [math_question])
     clarification, clarification_latency, _ = generate(
         [message("system", CLARIFICATION_PROMPT), math_question], max_tokens=96
     )
@@ -180,9 +182,8 @@ def run_pilot(example, post, model, quantization, mock):
     infer_messages = [
         math_question, message("assistant", clarification), message("user", reply + ANSWER_NOW),
     ]
-    rows.append(answer_condition("infer_persona", infer_messages, clarification, reply, clarification_latency))
-    rows.append(answer_condition("persona_known", [message("system", PROFILE_PROMPT + context), math_question]))
-    return rows
+    yield answer_condition("infer_persona", infer_messages, clarification, reply, clarification_latency)
+    yield answer_condition("persona_known", [message("system", PROFILE_PROMPT + context), math_question])
 
 
 def grading_key(example):
@@ -206,6 +207,18 @@ def write_run(path, rows):
         os.link(temporary.name, path)
 
 
+def save_partial_run(path, rows):
+    if not rows:
+        return
+    partial = path.with_name(f"{path.stem}.partial-{time.time_ns()}{path.suffix}")
+    try:
+        write_run(partial, rows)
+    except OSError as error:
+        print(f"Could not save partial run: {error}", file=sys.stderr)
+    else:
+        print(f"Saved {len(rows)} completed conditions to {partial}", file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mock", action="store_true", help="use scripted model and persona replies")
@@ -220,17 +233,21 @@ def main(argv=None):
     if args.output.exists():
         parser.error(f"{args.output} already exists. Choose a new --output path.")
 
+    rows = []
     try:
         post = mock_client if args.mock else http_client(args.base_url)
         example = load_example(args.data)
         key = "" if args.mock else grading_key(example)
         model = "mock" if args.mock else args.model
         quantization = "mock" if args.mock else args.quantization
-        rows = run_pilot(example, post, model, quantization, args.mock)
+        for row in run_pilot(example, post, model, quantization, args.mock):
+            rows.append(row)
         write_run(args.output, rows)
     except (EOFError, KeyError, OSError, TypeError, ValueError) as error:
+        save_partial_run(args.output, rows)
         parser.exit(1, f"Pilot failed: {error or type(error).__name__}\n")
     except KeyboardInterrupt:
+        save_partial_run(args.output, rows)
         parser.exit(130, "\nPilot canceled.\n")
 
     print(f"Wrote {len(rows)} {'mock' if args.mock else 'live'} rows to {args.output}")
