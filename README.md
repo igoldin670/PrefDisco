@@ -77,7 +77,7 @@ The runner sends one short chat request to check the endpoint before the pilot. 
 
 ### Five-problem run
 
-Start the same server with `--ctx-size 5120` to fit the full profiles and a 2,048-token answer budget. Use one server slot and save a local copy of the pinned MATH release as `runs/math.jsonl`. The selected rows are the first eligible ones in release order for five distinct source problems. Each has a reference answer and the three pilot preference targets.
+Start the same server with `--ctx-size 5120 --cache-ram 0`. The larger context fits the full profiles and 2,048-token answer budget. Disabling the RAM prompt cache leaves memory available for CPU offload on a 16 GB laptop. Use one server slot and save a local copy of the pinned MATH release as `runs/math.jsonl`. The selected rows are the first eligible ones in release order for five distinct source problems. Each has a reference answer and the three pilot preference targets.
 
 ```bash
 mkdir -p runs/expanded-2048
