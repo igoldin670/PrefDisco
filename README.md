@@ -33,6 +33,8 @@ flowchart LR
 
 ## Laptop run results
 
+[Download the research paper (Word)](docs/PrefDisco_Laptop_Study.docx)
+
 The laptop generated all **15 answers across five MATH problems**. Four problems met the focused-reply rule and enter the paired comparison below. A separate request to the same local model played the benchmark persona during this unattended batch. All conditions used Qwen3.8-27B `UD-IQ2_XS`, a 2,048-token final-answer cap, and temperature 0. Inference ran on a Linux laptop with an RTX 3060 Laptop GPU (6 GiB VRAM), 16 GB of system RAM, and 30 layers offloaded to the GPU through `llama.cpp`.
 
 | Measure across four paired problems | Question only | One clarification | Full persona |
