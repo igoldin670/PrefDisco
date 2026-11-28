@@ -93,6 +93,8 @@ This pack is **66.4 GB** on disk and needs about **37.6 GB** of resident weights
 
 The pilot uses one clarification, a human playing the released persona, and manual grades. The terminal prints the reference and preference targets after a live run. Open `runs/pilot.jsonl` to compare the three final answers. Each row records its condition and model, the clarification and reply if present, and request times in seconds. The reply time and endpoint check are excluded from those times.
 
+If a final answer reaches the shared 1,024-token cap, the runner saves the text generated so far and records `length` as its `final_finish_reason`. Check whether the visible answer and reasoning are complete before scoring.
+
 | Score | Rule |
 | --- | --- |
 | **Math correctness · 0 or 1** | Give 1 for a result equivalent to the reference with sound reasoning. Give 0 otherwise. |

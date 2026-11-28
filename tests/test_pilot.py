@@ -56,7 +56,9 @@ def fake_endpoint(replies):
             if index >= len(replies):
                 self.send_error(500, "Unexpected request")
                 return
-            body = {"choices": [{"message": {"content": replies[index]}, "finish_reason": "stop"}]}
+            reply = replies[index]
+            choice = {"message": {"content": reply}, "finish_reason": "stop"} if isinstance(reply, str) else reply
+            body = {"choices": [choice]}
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -134,6 +136,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual([row["final_answer"] for row in rows], ["direct answer", "inferred answer", "known answer"])
         for row in rows:
             self.assertEqual(row["example_id"], pilot.EXAMPLE_ID)
+            self.assertEqual(row["final_finish_reason"], "stop")
             self.assertEqual((row["model"], row["quantization"], row["mode"]), ("Qwen3.8-27B", "UD-IQ2_XS", "local"))
             self.assertEqual(row["pilot"], {"clarification_budget": 1, "respondent": "human_role_play", "grading": "manual"})
             self.assertGreaterEqual(row["final_latency_s"], 0)
@@ -142,6 +145,20 @@ class PilotTests(unittest.TestCase):
         self.assertGreaterEqual(rows[1]["clarification_latency_s"], 0)
         for row in (rows[0], rows[2]):
             self.assertEqual((row["clarification"], row["reply"], row["clarification_latency_s"]), (None, None, None))
+
+    def test_capped_final_answers_are_saved(self):
+        partial = {"message": {"content": "Partial answer"}, "finish_reason": "length"}
+        empty = {"message": {}, "finish_reason": "length"}
+        with fake_endpoint(["OK", partial, CLARIFICATION, "inferred answer", empty]) as (url, requests):
+            with patch("builtins.input", return_value=REPLY), redirect_stdout(io.StringIO()) as console:
+                pilot.main(self.live_args(url))
+
+        self.assertEqual(len(requests), 5)
+        self.assertEqual(
+            [(row["final_answer"], row["final_finish_reason"]) for row in self.rows()],
+            [("Partial answer", "length"), ("inferred answer", "stop"), ("", "length")],
+        )
+        self.assertIn("token limit in no_prompt, persona_known", console.getvalue())
 
     def test_wrong_smoke_response_stops_before_the_pilot(self):
         with fake_endpoint(["Wrong smoke response"]) as (url, requests):

@@ -107,24 +107,29 @@ def run_pilot(example, post, model, quantization, mock):
     math_question = message("user", question)
     context = persona_context(example)
 
-    def generate(messages, max_tokens=FINAL_SETTINGS["max_tokens"]):
+    def generate(messages, max_tokens=FINAL_SETTINGS["max_tokens"], *, keep_partial=False):
         payload = {**FINAL_SETTINGS, "model": model, "messages": messages, "max_tokens": max_tokens}
         started = time.perf_counter()
         response = post(payload)
         elapsed = time.perf_counter() - started
         try:
             choice = response["choices"][0]
-            content = choice["message"]["content"]
-        except (IndexError, KeyError, TypeError) as error:
+            content = choice["message"].get("content")
+        except (AttributeError, IndexError, KeyError, TypeError) as error:
             raise ValueError("Expected an OpenAI-compatible chat completion") from error
-        if choice.get("finish_reason") == "length":
-            raise ValueError(f"The model reached the {max_tokens}-token limit")
-        if not isinstance(content, str) or not content.strip():
+        finish_reason = choice.get("finish_reason")
+        if finish_reason == "length":
+            if not keep_partial:
+                raise ValueError(f"The model reached the {max_tokens}-token limit")
+            # A capped final answer is still an outcome to grade.
+            if content is None:
+                content = ""
+        if not isinstance(content, str) or (not content.strip() and finish_reason != "length"):
             raise ValueError("The model returned an empty message")
-        return content.strip(), elapsed
+        return content.strip(), elapsed, finish_reason
 
-    def record(condition, final, clarification=None, reply=None, clarification_latency=None):
-        final_answer, final_latency = final
+    def answer_condition(condition, messages, clarification=None, reply=None, clarification_latency=None):
+        final_answer, final_latency, finish_reason = generate(messages, keep_partial=True)
         return {
             "example_id": example["problem_id"],
             "dataset_revision": DATASET_REVISION,
@@ -135,6 +140,7 @@ def run_pilot(example, post, model, quantization, mock):
             "clarification": clarification,
             "reply": reply,
             "final_answer": final_answer,
+            "final_finish_reason": finish_reason,
             "clarification_latency_s": clarification_latency,
             "final_latency_s": final_latency,
             "final_settings": FINAL_SETTINGS,
@@ -147,14 +153,14 @@ def run_pilot(example, post, model, quantization, mock):
 
     if not mock:
         print("Checking the local endpoint with one short request...", flush=True)
-        smoke, _ = generate([message("user", SMOKE_PROMPT)], max_tokens=16)
+        smoke, _, _ = generate([message("user", SMOKE_PROMPT)], max_tokens=16)
         if smoke.upper().rstrip(".") != "OK":
             raise ValueError("The endpoint preflight expected a short OK response")
         print("Generating the question-only answer and one clarification...", flush=True)
 
     # Each condition starts a fresh request. Only the inference condition carries a dialogue.
-    rows = [record("no_prompt", generate([math_question]))]
-    clarification, clarification_latency = generate(
+    rows = [answer_condition("no_prompt", [math_question])]
+    clarification, clarification_latency, _ = generate(
         [message("system", CLARIFICATION_PROMPT), math_question], max_tokens=96
     )
     if clarification.count("?") != 1 or not clarification.endswith("?") or "\n" in clarification:
@@ -171,12 +177,11 @@ def run_pilot(example, post, model, quantization, mock):
             raise ValueError("A persona reply is required. Use 'I have no preference' if applicable")
         print("Generating the two remaining answers...", flush=True)
 
-    infer_final = generate([
+    infer_messages = [
         math_question, message("assistant", clarification), message("user", reply + ANSWER_NOW),
-    ])
-    rows.append(record("infer_persona", infer_final, clarification, reply, clarification_latency))
-    known_final = generate([message("system", PROFILE_PROMPT + context), math_question])
-    rows.append(record("persona_known", known_final))
+    ]
+    rows.append(answer_condition("infer_persona", infer_messages, clarification, reply, clarification_latency))
+    rows.append(answer_condition("persona_known", [message("system", PROFILE_PROMPT + context), math_question]))
     return rows
 
 
@@ -229,6 +234,9 @@ def main(argv=None):
         parser.exit(130, "\nPilot canceled.\n")
 
     print(f"Wrote {len(rows)} {'mock' if args.mock else 'live'} rows to {args.output}")
+    capped = [row["condition"] for row in rows if row["final_finish_reason"] == "length"]
+    if capped:
+        print(f"Reached the final-answer token limit in {', '.join(capped)}. Partial output was saved.")
     if key:
         print(f"\n{key}")
 
